@@ -168,7 +168,7 @@ if [[ "$quota_model" =~ [Aa][Rr][Gg][Oo][Nn] ]]; then
     elif [[ -z "$bucket_wk" ]]; then
         bucket_wk=$(resolve_quota_bucket "(weekly|7d|wk)$" "^gemini" "argon")
     fi
-elif [[ "$quota_model" =~ ([Gg][Ee][Mm][Ii][Nn][Ii]|[Cc][Aa][Rr][Bb][Oo][Nn]|[Hh][Yy][Dd][Rr][Oo][Gg][Ee][Nn]|[Nn][Ee][Oo][Nn]) ]]; then
+elif [[ "$quota_model" =~ ([Gg][Ee][Mm][Ii][Nn][Ii]|[Cc][Aa][Rr][Bb][Oo][Nn]|[Hh][Yy][Dd][Rr][Oo][Gg][Ee][Nn]|[Hh][Ee][Ll][Ii][Uu][Mm]|[Nn][Ee][Oo][Nn]) ]]; then
     bucket_5h=$(resolve_quota_bucket "5h$" "^gemini" "argon")
     bucket_wk=$(resolve_quota_bucket "(weekly|7d|wk)$" "^gemini" "argon")
 else
@@ -179,7 +179,8 @@ fi
 IFS=$'\t' read -r quota_5h_key quota_5h_raw quota_5h_rem quota_5h_rst <<< "$bucket_5h"
 IFS=$'\t' read -r quota_wk_key quota_wk_raw quota_wk_rem quota_wk_rst <<< "$bucket_wk"
 
-session_id=$(printf "%s" "$json_payload" | jq -r '.session_id // "default"')
+session_id=$(printf "%s" "$json_payload" | jq -r '.session_id // empty')
+session_id="${session_id:-default}"
 curr_tokens=$(printf "%s" "$json_payload" | jq -r '((.context_window.total_input_tokens // 0) + (.context_window.total_output_tokens // 0)) | floor')
 now_ts="${AGY_STATUSLINE_NOW:-$(date +%s)}"
 stale_threshold="${AGY_QUOTA_STALE_SECONDS:-120}"
