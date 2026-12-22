@@ -79,7 +79,9 @@ export AGY_CLASSIC_MODE=1
 | :--- | :--- | :--- |
 | `AGY_CLASSIC_MODE` | `0` | Set to `1` to replace Nerd Font icons with ASCII/Unicode fallbacks (`~4m` instead of `⟳4m`). |
 | `AGY_SETTINGS_FILE` | `~/.gemini/antigravity-cli/settings.json` | Antigravity CLI settings file used to resolve Orchestrator planner/executor models. |
-| `AGY_CACHE_DIR` | `~/.cache/agy-statusline` | Directory used for quota state caching and debug capture files. |
+| `AGY_CACHE_DIR` | `~/.cache/agy-statusline` | Directory used for quota state caching, VCS dirty caching, and debug capture files. |
+| `AGY_VCS_CACHE_FILE` | `$AGY_CACHE_DIR/vcs-cache.tsv` | Atomic TTL cache storing Git dirty state per repo root when `vcs` metadata is omitted from the payload. |
+| `AGY_VCS_CACHE_TTL` | `10` | Seconds to reuse cached Git dirty state (`0` disables caching). Branch/HEAD resolution reads `.git/HEAD` directly (including worktrees) with no `git` subprocess. |
 | `AGY_QUOTA_STALE_SECONDS` | `120` | Seconds before an unchanged quota snapshot during an active turn displays the staleness badge and burn-rate projection. |
 | `AGY_QUOTA_STATE_FILE` | `$AGY_CACHE_DIR/quota-state.json` | JSON file storing per-session quota snapshots for staleness and burn-rate calculations. |
 | `AGY_STATUSLINE_DEBUG` | `0` | Set to `1` to log raw payloads as JSONL. |
