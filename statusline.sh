@@ -386,7 +386,7 @@ if [[ ( -n "$quota_5h_key" || -n "$quota_wk_key" ) && "$now_ts" =~ ^[0-9]+$ ]]; 
                 if ($v | type) == "number" then ($v | floor)
                 elif ($v | type) == "string" and ($v | test("^[0-9]+$")) then ($v | tonumber)
                 else null end;
-            def step($state; $key; $raw; $rem_s):
+            def step($state; $key; $raw; $rem_s; $allow_proj):
                 if ($key == "" or $raw == "" or $rem_s == "") then
                     { state: $state, changed: false, age: 0, eff: $rem_s, proj: 0 }
                 else
@@ -417,11 +417,11 @@ if [[ ( -n "$quota_5h_key" || -n "$quota_wk_key" ) && "$now_ts" =~ ^[0-9]+$ ]]; 
                     (to_int($entry.prev_tokens) // 0) as $ptok |
                     (to_int($entry.tokens) // 0) as $etok |
                     (
-                        if ($active == 1 and $age >= $stale and $prem != null and $pts != null and $ets != null and $prem > $brem and $ets > $pts) then
+                        if ($allow_proj == 1 and $active == 1 and $age >= $stale and $prem != null and $pts != null and $ets != null and $prem > $brem and $ets > $pts) then
                             ($prem - $brem) as $drem |
                             ($ets - $pts) as $dts |
-                            ((($drem * $age) / $dts) | floor) as $dt |
-                            (if ($etok > $ptok and $tok > $etok) then ((($drem * ($tok - $etok)) / ($etok - $ptok)) | floor) else 0 end) as $dk |
+                            (if $dts >= 60 then ((($drem * $age) / $dts) | floor) else 0 end) as $dt |
+                            (if (($etok - $ptok) >= 5000 and $tok > $etok) then ((($drem * ($tok - $etok)) / ($etok - $ptok)) | floor) else 0 end) as $dk |
                             (if $dk > $dt then $dk else $dt end) as $drop |
                             if $drop > 0 then
                                 { eff: (if ($brem - $drop) < 0 then 0 else ($brem - $drop) end), proj: 1 }
@@ -438,8 +438,8 @@ if [[ ( -n "$quota_5h_key" || -n "$quota_wk_key" ) && "$now_ts" =~ ^[0-9]+$ ]]; 
                 end;
 
             (if type == "object" then . else {} end) as $base |
-            step($base; $k5; $r5; $m5) as $s5 |
-            step($s5.state; $kw; $rw; $mw) as $sw |
+            step($base; $k5; $r5; $m5; 1) as $s5 |
+            step($s5.state; $kw; $rw; $mw; 0) as $sw |
             ($s5.changed or $sw.changed or ($force == 1) or (type != "object")) as $dirty |
             ($s5.age | tostring),
             $s5.eff,

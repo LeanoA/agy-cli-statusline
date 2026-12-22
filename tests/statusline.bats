@@ -744,3 +744,47 @@ EOF
     done <<< "$stripped"
   done
 }
+
+@test "Quota burn-rate: ignores sub-minute time jumps and tiny token deltas to avoid false reds" {
+  # Sub-minute time jump: 2% drop in 10s must not project -36% at age=180s
+  p1='{"agent_state":"idle","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.52,"reset_in_seconds":3600}}}'
+  p2='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.50,"reset_in_seconds":3590}}}'
+
+  run bash -c "printf '%s' '$p1' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$p2' | AGY_STATUSLINE_NOW=1010 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$p2' | AGY_STATUSLINE_NOW=1190 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"5H: "*"50%"*"⟳3m"* ]] || false
+  [[ "$output" != *"~"* ]] || false
+
+  # Tiny token delta (500 tok for 1% drop) must not project 60% drop on 30k token turn
+  local state_tok="$BATS_TEST_TMPDIR/tok-state.json"
+  t1='{"agent_state":"idle","model":{"display_name":"gemini-2.5-pro"},"context_window":{"total_input_tokens":10000,"total_output_tokens":0},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.51,"reset_in_seconds":3600}}}'
+  t2='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"context_window":{"total_input_tokens":10500,"total_output_tokens":0},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.50,"reset_in_seconds":3480}}}'
+  t3='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"context_window":{"total_input_tokens":40500,"total_output_tokens":0},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.50,"reset_in_seconds":3300}}}'
+
+  run bash -c "printf '%s' '$t1' | AGY_QUOTA_STATE_FILE=\"$state_tok\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$t2' | AGY_QUOTA_STATE_FILE=\"$state_tok\" AGY_STATUSLINE_NOW=1120 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$t3' | AGY_QUOTA_STATE_FILE=\"$state_tok\" AGY_STATUSLINE_NOW=1300 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"38;5;196m"* ]] || false
+  [[ "$output" == *"49%"* ]] || false
+}
+
+@test "Quota burn-rate: keeps staleness badge on 7D without extrapolating weekly drops" {
+  w1='{"agent_state":"idle","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-weekly":{"remaining_fraction":0.52,"reset_in_seconds":500000}}}'
+  w2='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-weekly":{"remaining_fraction":0.50,"reset_in_seconds":499940}}}'
+
+  run bash -c "printf '%s' '$w1' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$w2' | AGY_STATUSLINE_NOW=1060 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$w2' | AGY_STATUSLINE_NOW=1300 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"7D: "*"50%"*"⟳4m"* ]] || false
+  [[ "$output" != *"~"* ]] || false
+}
