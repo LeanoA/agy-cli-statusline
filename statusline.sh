@@ -37,14 +37,116 @@ if [[ "${AGY_STATUSLINE_DEBUG:-0}" == "1" || -f "$AGY_DEBUG_FLAG" ]]; then
     capture_payload || true
 fi
 
-# --- 3. Extract JSON Fields ---
-agent_state=$(printf "%s" "$json_payload" | jq -r '.agent_state // "idle"')
-model=$(printf "%s" "$json_payload" | jq -r '.model.display_name // "unknown"')
-permission_mode=$(printf "%s" "$json_payload" | jq -r '.permission_mode // .cycle_mode // empty')
-ctx_pct=$(printf "%s" "$json_payload" | jq -r '.context_window.used_percentage // 0 | floor')
-git_branch=$(printf "%s" "$json_payload" | jq -r '.vcs?.branch? // empty')
-git_dirty=$(printf "%s" "$json_payload" | jq -r '.vcs?.dirty? // false')
-cwd=$(printf "%s" "$json_payload" | jq -r '.cwd // empty')
+# --- Helper for atomic file writes (temp + rename, clean up on failure) ---
+atomic_write_file() {
+    local target="$1"
+    local content="$2"
+    local dir tmp
+    dir="$(dirname "$target")"
+    mkdir -p "$dir" 2>/dev/null || return 0
+    tmp="${target}.tmp.$$"
+    if printf "%s\n" "$content" > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$target" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+}
+
+# --- 3. Extract JSON Fields & Resolve Quota Buckets (Single-Pass jq) ---
+# shellcheck disable=SC2016
+JQ_BUCKET_HELPERS='
+    def clean: tostring | gsub("[\\r\\n]"; " ");
+    def pick_bucket($win; $fam; $exc):
+        (.quota // {}) | to_entries
+        | map(select(
+            (.key | test($win; "i")) and
+            (.key | test($fam; "i")) and
+            (($exc == "") or ((.key | test($exc; "i")) | not)) and
+            (.value.remaining_fraction != null)
+          ))
+        | first // null;
+    def resolve_pair($qmodel):
+        if ($qmodel | test("argon"; "i")) then
+            (pick_bucket("5h$"; "argon"; "")) as $b5 |
+            (pick_bucket("(weekly|7d|wk)$"; "argon"; "")) as $bw |
+            if ($b5 == null and $bw == null) then
+                [pick_bucket("5h$"; "^gemini"; "argon"), pick_bucket("(weekly|7d|wk)$"; "^gemini"; "argon")]
+            elif ($bw == null) then
+                [$b5, pick_bucket("(weekly|7d|wk)$"; "^gemini"; "argon")]
+            else
+                [$b5, $bw]
+            end
+        elif ($qmodel | test("gemini|carbon|hydrogen|helium|neon"; "i")) then
+            [pick_bucket("5h$"; "^gemini"; "argon"), pick_bucket("(weekly|7d|wk)$"; "^gemini"; "argon")]
+        else
+            [pick_bucket("5h$"; "^3p"; "argon|gemini"), pick_bucket("(weekly|7d|wk)$"; "^3p"; "argon|gemini")]
+        end;
+    def fmt_bucket($b):
+        if $b == null then ["", "", "", ""]
+        else [
+            ($b.key | clean),
+            ($b.value.remaining_fraction | tostring),
+            (($b.value.remaining_fraction * 100 | floor) | tostring),
+            (($b.value.reset_in_seconds // "") | clean)
+        ] end;
+'
+
+parsed_fields=$(printf "%s" "$json_payload" | jq -r "$JQ_BUCKET_HELPERS"'
+    (.agent_state // "idle" | clean) as $agent_state |
+    (.model.display_name // "unknown" | clean) as $model |
+    (.permission_mode // .cycle_mode // "" | clean) as $perm |
+    ((.context_window.used_percentage // 0 | floor) | tostring) as $ctx_pct |
+    (.vcs?.branch? // "" | clean) as $git_branch |
+    (.vcs?.dirty? // false | tostring) as $git_dirty |
+    (.cwd // "" | clean) as $cwd |
+    ((.terminal_width // 80) | tostring) as $term_width |
+    ((.task_count // 0) | tostring) as $task_count |
+    (([.subagents[]? | select(.status == "running" or .status == "active")] | length) | tostring) as $subagent_count |
+    (if (.orchestrator? | type) == "object" then (.orchestrator.planner // "" | clean) else "" end) as $orch_planner |
+    (if (.orchestrator? | type) == "object" then (.orchestrator.executor // "" | clean) else "" end) as $orch_executor |
+    (if (.session_id == null or .session_id == "") then "default" else (.session_id | clean) end) as $session_id |
+    ((((.context_window.total_input_tokens // 0) + (.context_window.total_output_tokens // 0)) | floor) | tostring) as $curr_tokens |
+    (
+        if ($model | test("^orchestrator"; "i")) and ($orch_planner != "") and ($orch_executor != "") then
+            if ($perm | ascii_downcase) == "plan" then $orch_planner else $orch_executor end
+        else $model end
+    ) as $qmodel |
+    resolve_pair($qmodel) as $pair |
+    fmt_bucket($pair[0]) as $f5 |
+    fmt_bucket($pair[1]) as $fw |
+    [
+        $agent_state, $model, $perm, $ctx_pct, $git_branch, $git_dirty, $cwd,
+        $term_width, $task_count, $subagent_count, $orch_planner, $orch_executor,
+        $session_id, $curr_tokens,
+        $f5[0], $f5[1], $f5[2], $f5[3],
+        $fw[0], $fw[1], $fw[2], $fw[3]
+    ] | .[]
+')
+
+{
+    IFS= read -r agent_state || true
+    IFS= read -r model || true
+    IFS= read -r permission_mode || true
+    IFS= read -r ctx_pct || true
+    IFS= read -r git_branch || true
+    IFS= read -r git_dirty || true
+    IFS= read -r cwd || true
+    IFS= read -r term_width || true
+    IFS= read -r task_count || true
+    IFS= read -r subagent_count || true
+    IFS= read -r orch_planner || true
+    IFS= read -r orch_executor || true
+    IFS= read -r session_id || true
+    IFS= read -r curr_tokens || true
+    IFS= read -r quota_5h_key || true
+    IFS= read -r quota_5h_raw || true
+    IFS= read -r quota_5h_rem || true
+    IFS= read -r quota_5h_rst || true
+    IFS= read -r quota_wk_key || true
+    IFS= read -r quota_wk_raw || true
+    IFS= read -r quota_wk_rem || true
+    IFS= read -r quota_wk_rst || true
+} <<< "$parsed_fields"
 
 if [[ -z "$git_branch" && -n "$cwd" ]]; then
     if git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -60,9 +162,6 @@ if [[ -z "$git_branch" && -n "$cwd" ]]; then
         fi
     fi
 fi
-term_width=$(printf "%s" "$json_payload" | jq -r '.terminal_width // 80')
-task_count=$(printf "%s" "$json_payload" | jq -r '.task_count // 0')
-subagent_count=$(printf "%s" "$json_payload" | jq -r '[ .subagents[]? | select(.status == "running" or .status == "active") ] | length')
 
 shorten_orch_model() {
     local m="$1"
@@ -84,44 +183,30 @@ shorten_orch_model() {
     printf "%s" "$m"
 }
 
-read_orch_roles() {
-    local source_type="$1"
-    local raw_lines=""
-    if [[ "$source_type" == "payload" ]]; then
-        raw_lines=$(printf "%s" "$json_payload" | jq -r '
-            if (.orchestrator? | type) == "object" then
-                (.orchestrator.planner // ""), (.orchestrator.executor // "")
-            else empty end
-        ' 2>/dev/null || true)
-    elif [[ -f "$AGY_SETTINGS_FILE" ]]; then
-        raw_lines=$(jq -r '
-            if (.orchestrator? | type) == "object" then
-                (.orchestrator.planner // ""), (.orchestrator.executor // "")
-            else empty end
-        ' "$AGY_SETTINGS_FILE" 2>/dev/null || true)
-    fi
-    if [[ -n "$raw_lines" ]]; then
-        local idx=0 line
-        while IFS= read -r line; do
-            if (( idx == 0 )) && [[ -z "$orch_planner" ]]; then
-                orch_planner="$line"
-            elif (( idx == 1 )) && [[ -z "$orch_executor" ]]; then
-                orch_executor="$line"
-            fi
-            idx=$(( idx + 1 ))
-        done <<< "$raw_lines"
-    fi
-}
-
 quota_model="$model"
 if [[ "$model" =~ ^[Oo]rchestrator ]]; then
-    orch_planner=""
-    orch_executor=""
-    read_orch_roles "payload"
-    if [[ -z "$orch_planner" || -z "$orch_executor" ]]; then
-        read_orch_roles "settings"
+    # Fill only missing roles from AGY_SETTINGS_FILE; tolerate missing/corrupt settings.
+    if [[ ( -z "$orch_planner" || -z "$orch_executor" ) && -f "$AGY_SETTINGS_FILE" ]]; then
+        settings_roles=$(jq -r '
+            def clean: tostring | gsub("[\\r\\n]"; " ");
+            if (.orchestrator? | type) == "object" then
+                (.orchestrator.planner // "" | clean),
+                (.orchestrator.executor // "" | clean)
+            else empty end
+        ' "$AGY_SETTINGS_FILE" 2>/dev/null || true)
+        if [[ -n "$settings_roles" ]]; then
+            s_planner=""
+            s_executor=""
+            {
+                IFS= read -r s_planner || true
+                IFS= read -r s_executor || true
+            } <<< "$settings_roles"
+            if [[ -z "$orch_planner" ]]; then orch_planner="$s_planner"; fi
+            if [[ -z "$orch_executor" ]]; then orch_executor="$s_executor"; fi
+        fi
     fi
     if [[ -n "$orch_planner" && -n "$orch_executor" ]]; then
+        orig_model="$model"
         orch_arrow="→"
         if [[ "${AGY_CLASSIC_MODE:-0}" == "1" ]]; then
             orch_arrow="->"
@@ -133,55 +218,26 @@ if [[ "$model" =~ ^[Oo]rchestrator ]]; then
         else
             quota_model="$orch_executor"
         fi
+        # Re-resolve quota buckets only when settings changed the active quota model.
+        if [[ "$quota_model" != "$orig_model" && -f "$AGY_SETTINGS_FILE" ]]; then
+            resolved_orch_buckets=$(printf "%s" "$json_payload" | jq -r --arg qmodel "$quota_model" "$JQ_BUCKET_HELPERS"'
+                resolve_pair($qmodel) as $pair |
+                (fmt_bucket($pair[0]) + fmt_bucket($pair[1])) | .[]
+            ')
+            {
+                IFS= read -r quota_5h_key || true
+                IFS= read -r quota_5h_raw || true
+                IFS= read -r quota_5h_rem || true
+                IFS= read -r quota_5h_rst || true
+                IFS= read -r quota_wk_key || true
+                IFS= read -r quota_wk_raw || true
+                IFS= read -r quota_wk_rem || true
+                IFS= read -r quota_wk_rst || true
+            } <<< "$resolved_orch_buckets"
+        fi
     fi
 fi
 
-# Dynamically resolve 5h and weekly quota buckets for the active model
-resolve_quota_bucket() {
-    local window_regex="$1"
-    local family_regex="$2"
-    local exclude_regex="${3:-}"
-    printf "%s" "$json_payload" | jq -r \
-        --arg win "$window_regex" \
-        --arg fam "$family_regex" \
-        --arg exc "$exclude_regex" '
-        (.quota // {}) | to_entries
-        | map(select(
-            (.key | test($win; "i")) and
-            (.key | test($fam; "i")) and
-            (($exc == "") or ((.key | test($exc; "i")) | not)) and
-            (.value.remaining_fraction != null)
-          ))
-        | first // empty
-        | "\(.key)\t\(.value.remaining_fraction)\t\((.value.remaining_fraction * 100 | floor))\t\(.value.reset_in_seconds // "")"
-    '
-}
-
-bucket_5h=""
-bucket_wk=""
-if [[ "$quota_model" =~ [Aa][Rr][Gg][Oo][Nn] ]]; then
-    bucket_5h=$(resolve_quota_bucket "5h$" "argon")
-    bucket_wk=$(resolve_quota_bucket "(weekly|7d|wk)$" "argon")
-    if [[ -z "$bucket_5h" && -z "$bucket_wk" ]]; then
-        bucket_5h=$(resolve_quota_bucket "5h$" "^gemini" "argon")
-        bucket_wk=$(resolve_quota_bucket "(weekly|7d|wk)$" "^gemini" "argon")
-    elif [[ -z "$bucket_wk" ]]; then
-        bucket_wk=$(resolve_quota_bucket "(weekly|7d|wk)$" "^gemini" "argon")
-    fi
-elif [[ "$quota_model" =~ ([Gg][Ee][Mm][Ii][Nn][Ii]|[Cc][Aa][Rr][Bb][Oo][Nn]|[Hh][Yy][Dd][Rr][Oo][Gg][Ee][Nn]|[Hh][Ee][Ll][Ii][Uu][Mm]|[Nn][Ee][Oo][Nn]) ]]; then
-    bucket_5h=$(resolve_quota_bucket "5h$" "^gemini" "argon")
-    bucket_wk=$(resolve_quota_bucket "(weekly|7d|wk)$" "^gemini" "argon")
-else
-    bucket_5h=$(resolve_quota_bucket "5h$" "^3p" "argon|gemini")
-    bucket_wk=$(resolve_quota_bucket "(weekly|7d|wk)$" "^3p" "argon|gemini")
-fi
-
-IFS=$'\t' read -r quota_5h_key quota_5h_raw quota_5h_rem quota_5h_rst <<< "$bucket_5h"
-IFS=$'\t' read -r quota_wk_key quota_wk_raw quota_wk_rem quota_wk_rst <<< "$bucket_wk"
-
-session_id=$(printf "%s" "$json_payload" | jq -r '.session_id // empty')
-session_id="${session_id:-default}"
-curr_tokens=$(printf "%s" "$json_payload" | jq -r '((.context_window.total_input_tokens // 0) + (.context_window.total_output_tokens // 0)) | floor')
 now_ts="${AGY_STATUSLINE_NOW:-$(date +%s)}"
 stale_threshold="${AGY_QUOTA_STALE_SECONDS:-120}"
 quota_state_file="${AGY_QUOTA_STATE_FILE:-$AGY_CACHE_DIR/quota-state.json}"
@@ -191,88 +247,129 @@ case "$agent_state" in
     thinking|working|running) is_active_turn=1 ;;
 esac
 
-# Track quota snapshot age and project burn rate per session+bucket.
-# Outputs: "<age_seconds>\t<effective_rem>\t<is_projected_0_or_1>"
-update_and_project_quota() {
-    local bkey="$1"
-    local braw="$2"
-    local brem="$3"
-    if [[ -z "$bkey" || -z "$braw" || -z "$brem" || ! "$now_ts" =~ ^[0-9]+$ ]]; then
-        printf "0\t%s\t0" "$brem"
-        return 0
-    fi
-    local skey="${session_id}:${bkey}"
-    local cur_state="{}"
+quota_5h_age=0
+quota_5h_eff="$quota_5h_rem"
+quota_5h_proj=0
+quota_wk_age=0
+quota_wk_eff="$quota_wk_rem"
+quota_wk_proj=0
+
+# Track quota snapshot age and project burn rate for both buckets in one jq pass.
+if [[ ( -n "$quota_5h_key" || -n "$quota_wk_key" ) && "$now_ts" =~ ^[0-9]+$ ]]; then
+    cur_state="{}"
+    state_corrupt=0
     if [[ -f "$quota_state_file" ]]; then
         cur_state=$(cat "$quota_state_file" 2>/dev/null || printf "{}")
-    fi
-    local snap_raw snap_rem snap_ts snap_tok prev_rem prev_ts prev_tok
-    IFS=$'\t' read -r snap_raw snap_rem snap_ts snap_tok prev_rem prev_ts prev_tok <<< "$(printf "%s" "$cur_state" | jq -r --arg k "$skey" '
-        .[$k] | if . != null then
-            "\(.raw // "")\t\(.rem // "")\t\(.ts // "")\t\(.tokens // 0)\t\(.prev_rem // "")\t\(.prev_ts // "")\t\(.prev_tokens // 0)"
-        else "" end
-    ' 2>/dev/null || true)"
-
-    if [[ -z "$snap_raw" || "$snap_raw" != "$braw" || ! "$snap_ts" =~ ^[0-9]+$ ]]; then
-        prev_rem="$snap_rem"
-        prev_ts="$snap_ts"
-        prev_tok="${snap_tok:-0}"
-        snap_raw="$braw"
-        snap_rem="$brem"
-        snap_ts="$now_ts"
-        snap_tok="$curr_tokens"
-        mkdir -p "$(dirname "$quota_state_file")" 2>/dev/null || true
-        local new_state
-        new_state=$(printf "%s" "$cur_state" | jq -c \
-            --arg k "$skey" \
-            --arg raw "$braw" \
-            --argjson rem "${brem:-0}" \
-            --argjson ts "$now_ts" \
-            --argjson tok "${curr_tokens:-0}" '
-            . + {($k): {
-                raw: $raw,
-                rem: $rem,
-                ts: $ts,
-                tokens: $tok,
-                prev_raw: (.[$k].raw // null),
-                prev_rem: (.[$k].rem // null),
-                prev_ts: (.[$k].ts // null),
-                prev_tokens: (.[$k].tokens // 0)
-            }}
-        ' 2>/dev/null || true)
-        if [[ -n "$new_state" ]]; then
-            printf "%s\n" "$new_state" > "$quota_state_file" 2>/dev/null || true
+        if [[ -z "$cur_state" ]]; then
+            cur_state="{}"
+            state_corrupt=1
         fi
     fi
 
-    local age=$(( now_ts - snap_ts ))
-    if (( age < 0 )); then age=0; fi
+    run_quota_state_jq() {
+        local input_json="$1"
+        local force_write="$2"
+        printf "%s" "$input_json" | jq -r \
+            --arg sid "$session_id" \
+            --arg k5 "$quota_5h_key" --arg r5 "$quota_5h_raw" --arg m5 "$quota_5h_rem" \
+            --arg kw "$quota_wk_key" --arg rw "$quota_wk_raw" --arg mw "$quota_wk_rem" \
+            --argjson now "$now_ts" \
+            --argjson tok "${curr_tokens:-0}" \
+            --argjson active "$is_active_turn" \
+            --argjson stale "$stale_threshold" \
+            --argjson force "$force_write" '
+            def to_int($v):
+                if ($v | type) == "number" then ($v | floor)
+                elif ($v | type) == "string" and ($v | test("^[0-9]+$")) then ($v | tonumber)
+                else null end;
+            def step($state; $key; $raw; $rem_s):
+                if ($key == "" or $raw == "" or $rem_s == "") then
+                    { state: $state, changed: false, age: 0, eff: $rem_s, proj: 0 }
+                else
+                    ($rem_s | tonumber | floor) as $brem |
+                    ($sid + ":" + $key) as $skey |
+                    ($state[$skey] // null) as $cur |
+                    ($cur.raw // "") as $snap_raw |
+                    (to_int($cur.ts)) as $snap_ts |
+                    (if ($snap_raw == "" or $snap_raw != $raw or $snap_ts == null) then true else false end) as $upd |
+                    (
+                        if $upd then
+                            {
+                                raw: $raw,
+                                rem: $brem,
+                                ts: $now,
+                                tokens: $tok,
+                                prev_raw: ($cur.raw // null),
+                                prev_rem: ($cur.rem // null),
+                                prev_ts: ($cur.ts // null),
+                                prev_tokens: ($cur.tokens // 0)
+                            }
+                        else $cur end
+                    ) as $entry |
+                    (if ($now - (to_int($entry.ts) // $now)) < 0 then 0 else ($now - (to_int($entry.ts) // $now)) end) as $age |
+                    (to_int($entry.prev_rem)) as $prem |
+                    (to_int($entry.prev_ts)) as $pts |
+                    (to_int($entry.ts)) as $ets |
+                    (to_int($entry.prev_tokens) // 0) as $ptok |
+                    (to_int($entry.tokens) // 0) as $etok |
+                    (
+                        if ($active == 1 and $age >= $stale and $prem != null and $pts != null and $ets != null and $prem > $brem and $ets > $pts) then
+                            ($prem - $brem) as $drem |
+                            ($ets - $pts) as $dts |
+                            ((($drem * $age) / $dts) | floor) as $dt |
+                            (if ($etok > $ptok and $tok > $etok) then ((($drem * ($tok - $etok)) / ($etok - $ptok)) | floor) else 0 end) as $dk |
+                            (if $dk > $dt then $dk else $dt end) as $drop |
+                            if $drop > 0 then
+                                { eff: (if ($brem - $drop) < 0 then 0 else ($brem - $drop) end), proj: 1 }
+                            else { eff: $brem, proj: 0 } end
+                        else { eff: $brem, proj: 0 } end
+                    ) as $p |
+                    {
+                        state: (if $upd then ($state + {($skey): $entry}) else $state end),
+                        changed: $upd,
+                        age: $age,
+                        eff: ($p.eff | tostring),
+                        proj: $p.proj
+                    }
+                end;
 
-    local eff_rem="$brem"
-    local is_proj=0
-    if (( is_active_turn == 1 && age >= stale_threshold )); then
-        if [[ "$prev_rem" =~ ^[0-9]+$ && "$prev_ts" =~ ^[0-9]+$ ]] && (( prev_rem > brem && snap_ts > prev_ts )); then
-            local delta_rem=$(( prev_rem - brem ))
-            local delta_ts=$(( snap_ts - prev_ts ))
-            local drop_time=$(( delta_rem * age / delta_ts ))
-            local drop_tok=0
-            if [[ "$prev_tok" =~ ^[0-9]+$ && "$snap_tok" =~ ^[0-9]+$ ]] && (( snap_tok > prev_tok && curr_tokens > snap_tok )); then
-                drop_tok=$(( delta_rem * (curr_tokens - snap_tok) / (snap_tok - prev_tok) ))
-            fi
-            local drop="$drop_time"
-            if (( drop_tok > drop )); then drop="$drop_tok"; fi
-            if (( drop > 0 )); then
-                eff_rem=$(( brem - drop ))
-                if (( eff_rem < 0 )); then eff_rem=0; fi
-                is_proj=1
-            fi
+            (if type == "object" then . else {} end) as $base |
+            step($base; $k5; $r5; $m5) as $s5 |
+            step($s5.state; $kw; $rw; $mw) as $sw |
+            ($s5.changed or $sw.changed or ($force == 1) or (type != "object")) as $dirty |
+            ($s5.age | tostring),
+            $s5.eff,
+            ($s5.proj | tostring),
+            ($sw.age | tostring),
+            $sw.eff,
+            ($sw.proj | tostring),
+            (if $dirty then "1" else "0" end),
+            (if $dirty then ($sw.state | tojson) else empty end)
+        ' 2>/dev/null
+    }
+
+    if ! state_out=$(run_quota_state_jq "$cur_state" "$state_corrupt"); then
+        state_out=$(run_quota_state_jq "{}" "1" || true)
+    fi
+
+    if [[ -n "$state_out" ]]; then
+        state_dirty=0
+        new_state_json=""
+        {
+            IFS= read -r quota_5h_age || true
+            IFS= read -r quota_5h_eff || true
+            IFS= read -r quota_5h_proj || true
+            IFS= read -r quota_wk_age || true
+            IFS= read -r quota_wk_eff || true
+            IFS= read -r quota_wk_proj || true
+            IFS= read -r state_dirty || true
+            IFS= read -r new_state_json || true
+        } <<< "$state_out"
+        if [[ "$state_dirty" == "1" && -n "$new_state_json" ]]; then
+            atomic_write_file "$quota_state_file" "$new_state_json"
         fi
     fi
-    printf "%d\t%s\t%d" "$age" "$eff_rem" "$is_proj"
-}
-
-IFS=$'\t' read -r quota_5h_age quota_5h_eff quota_5h_proj <<< "$(update_and_project_quota "$quota_5h_key" "$quota_5h_raw" "$quota_5h_rem")"
-IFS=$'\t' read -r quota_wk_age quota_wk_eff quota_wk_proj <<< "$(update_and_project_quota "$quota_wk_key" "$quota_wk_raw" "$quota_wk_rem")"
+fi
 
 # --- 4. Theming & Colors ---
 C_RESET="\e[0m"

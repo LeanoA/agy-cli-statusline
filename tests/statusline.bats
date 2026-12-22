@@ -574,3 +574,72 @@ EOF
   [ "$status" -eq 0 ]
   [ "$output" = "default:gemini-5h,default:gemini-weekly" ]
 }
+
+@test "Perf: uses at most 2 jq invocations per render (payload extract + state)" {
+  local bin_dir="$BATS_TEST_TMPDIR/bin"
+  local count_file="$BATS_TEST_TMPDIR/jq.count"
+  local real_jq
+  real_jq="$(command -v jq)"
+  mkdir -p "$bin_dir"
+  cat > "$bin_dir/jq" <<EOF
+#!/usr/bin/env bash
+printf '1\n' >> "$count_file"
+exec "$real_jq" "\$@"
+EOF
+  chmod +x "$bin_dir/jq"
+
+  local payload='{"session_id":"s1","agent_state":"working","model":{"display_name":"Gemini 4 Neon (High)"},"terminal_width":200,"vcs":{"branch":"main","dirty":false},"context_window":{"used_percentage":24,"total_input_tokens":10000,"total_output_tokens":500},"quota":{"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+
+  # First call: snapshot changes (new entry), <= 2 jq calls (1 extract + 1 state)
+  : > "$count_file"
+  run bash -c "printf '%s' '$payload' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"81%"* ]] || false
+  local c1
+  c1="$(wc -l < "$count_file" | tr -d ' ')"
+  [ "$c1" -le 2 ]
+
+  # Second call: snapshot unchanged (same raw fractions), still <= 2 jq calls (1 extract + 1 state read)
+  : > "$count_file"
+  run bash -c "printf '%s' '$payload' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1240 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"⟳4m"* ]] || false
+  local c2
+  c2="$(wc -l < "$count_file" | tr -d ' ')"
+  [ "$c2" -le 2 ]
+}
+
+@test "Quota state: recovers from corrupt JSON, skips rewrite when unchanged, and leaves no temp files" {
+  local state_file="$AGY_CACHE_DIR/quota-state.json"
+  mkdir -p "$AGY_CACHE_DIR"
+  printf '{broken json' > "$state_file"
+
+  local payload='{"session_id":"s2","agent_state":"working","model":{"display_name":"Gemini 4 Neon (High)"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.7,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.8,"reset_in_seconds":86400}}}'
+  run bash -c "printf '%s' '$payload' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"70%"* ]] || false
+  [[ "$output" == *"80%"* ]] || false
+  run jq -r '."s2:gemini-5h".rem' "$state_file"
+  [ "$status" -eq 0 ]
+  [ "$output" = "70" ]
+  [ -z "$(find "$AGY_CACHE_DIR" -name '*.tmp*' -print)" ]
+
+  # Same snapshot must not rewrite state file (preserve inode)
+  local inode_before inode_after
+  inode_before="$(ls -i "$state_file" | awk '{print $1}')"
+  run bash -c "printf '%s' '$payload' | AGY_STATUSLINE_NOW=1150 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"⟳2m"* ]] || false
+  inode_after="$(ls -i "$state_file" | awk '{print $1}')"
+  [ "$inode_before" = "$inode_after" ]
+  [ -z "$(find "$AGY_CACHE_DIR" -name '*.tmp*' -print)" ]
+}
+
+@test "Orchestrator: handles corrupt AGY_SETTINGS_FILE gracefully" {
+  printf '{not valid json' > "$AGY_SETTINGS_FILE"
+  local payload='{"model":{"display_name":"Orchestrator (Neon)"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  run bash -c "printf '%s' '$payload' | bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Orchestrator (Neon)"* ]] || false
+  [[ "$output" == *"81%"* ]] || false
+}
