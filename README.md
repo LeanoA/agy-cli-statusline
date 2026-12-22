@@ -3,6 +3,7 @@
 Minimal, fast **Bash 3.2 + `jq`** status line for the **Google Antigravity CLI (`agy`)** — no Node.js runtime, no dependencies beyond `jq`, and **~37 ms** cold render latency.
 
 [![Bash 3.2+](https://img.shields.io/badge/bash-3.2%2B-4EAA25?style=flat-square)](https://www.gnu.org/software/bash/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![AI Friendly](https://img.shields.io/badge/🤖_AI-Friendly-blue?style=flat-square)](#-for-ai-agents)
 
 ![Agy Statusline Showcase](images/agy_status_line_nerdfont.png)
