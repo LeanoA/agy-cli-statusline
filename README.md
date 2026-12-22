@@ -90,6 +90,14 @@ export AGY_CLASSIC_MODE=1
 | `AGY_STATUSLINE_DEBUG_FILE` | `$AGY_CACHE_DIR/payloads.jsonl` | Destination file for captured payloads. |
 | `AGY_STATUSLINE_DEBUG_FLAG` | `<debug_file_dir>/debug.on` | Sentinel file that enables payload capture live without restarting `agy`. |
 
+## Diagnostics (`--doctor`)
+
+Run a read-only check of dependencies (`bash`, `jq`, `git`), `settings.json`, cache files, debug capture status, and a synthetic smoke render with latency:
+
+```bash
+~/.local/share/agy-statusline/statusline.sh --doctor
+```
+
 ## Debug: Payload Capture
 
 To inspect the raw JSON payload that `agy` sends to the status line, enable capture via environment variable before launching `agy`, or toggle the sentinel file live during a running session:
