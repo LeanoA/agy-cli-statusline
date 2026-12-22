@@ -709,3 +709,38 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *" wt-branch"* ]] || false
 }
+
+@test "Classic Mode: status indicators share identical fixed width across all states" {
+  local expected_len=""
+  local st expected_token line seg len
+  for pair in "idle:[IDLE]" "thinking:[THINK]" "working:[RUN]" "blocked:[BLOCK]"; do
+    st="${pair%%:*}"
+    expected_token="${pair#*:}"
+    run bash -c "printf '%s' '{\"agent_state\":\"$st\",\"model\":{\"display_name\":\"M\"},\"terminal_width\":200}' | AGY_CLASSIC_MODE=1 bash \"$SCRIPT\""
+    [ "$status" -eq 0 ]
+    line="$(printf '%s' "$output" | perl -pe 's/\e\[[0-9;]*m//g')"
+    seg="${line%% | *}"
+    [[ "$seg" == *"$expected_token"* ]] || false
+    len="${#seg}"
+    if [[ -z "$expected_len" ]]; then
+      expected_len="$len"
+      [ "$expected_len" -eq 7 ]
+    else
+      [ "$len" -eq "$expected_len" ]
+    fi
+  done
+}
+
+@test "Width invariant: Classic Mode output lines never exceed terminal_width across 40..200 cols" {
+  local payload='{"agent_state":"working","model":{"display_name":"Gemini 4 Neon (High)"},"terminal_width":WIDTH,"vcs":{"branch":"main","dirty":true},"context_window":{"used_percentage":42},"subagents":[{"status":"running"}],"task_count":2,"quota":{"gemini-5h":{"remaining_fraction":0.72,"reset_in_seconds":5400},"gemini-weekly":{"remaining_fraction":0.61,"reset_in_seconds":280000}}}'
+  local w p stripped line
+  for w in 40 60 80 100 120 160 200; do
+    p="${payload/WIDTH/$w}"
+    run bash -c "printf '%s' '$p' | AGY_CLASSIC_MODE=1 bash \"$SCRIPT\""
+    [ "$status" -eq 0 ]
+    stripped="$(printf '%s' "$output" | perl -pe 's/\e\[[0-9;]*m//g')"
+    while IFS= read -r line; do
+      [ "${#line}" -le "$w" ]
+    done <<< "$stripped"
+  done
+}

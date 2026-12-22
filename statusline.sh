@@ -540,9 +540,9 @@ format_reset() {
 
 # --- 5. Icon Definitions (Classic Mode Support) ---
 if [[ "${AGY_CLASSIC_MODE:-0}" == "1" ]]; then
-    ICON_STATUS_IDLE="[IDLE]"
+    ICON_STATUS_IDLE="[IDLE] "
     ICON_STATUS_THINKING="[THINK]"
-    ICON_STATUS_WORKING="[RUN]"
+    ICON_STATUS_WORKING="[RUN]  "
     ICON_STATUS_BLOCKED="[BLOCK]"
     ICON_MODEL="[MDL]"
     ICON_GIT_BRANCH="[GIT]"
