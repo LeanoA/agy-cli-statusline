@@ -833,3 +833,32 @@ EOF
   [[ "$output" == *"7D: "*"44%"* ]] || false
   [[ "$output" != *"88%"* ]] || false
 }
+
+@test "--doctor: reports checks without blocking on stdin, detects debug.on and corrupt state, and stays read-only" {
+  cat > "$AGY_SETTINGS_FILE" <<EOF
+{"statusLine":{"type":"","command":"$SCRIPT","enabled":true}}
+EOF
+  mkdir -p "$AGY_CACHE_DIR"
+  printf '{bad json' > "$AGY_CACHE_DIR/quota-state.json"
+  : > "$AGY_CACHE_DIR/debug.on"
+
+  run bash -c "bash \"$SCRIPT\" --doctor </dev/null"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"OK   bash "* ]] || false
+  [[ "$output" == *"OK   jq "* ]] || false
+  [[ "$output" == *"OK   settings "* ]] || false
+  [[ "$output" == *"WARN quota-state "* ]] || false
+  [[ "$output" == *"WARN debug "* ]] || false
+  [[ "$output" == *"OK   smoke-render"* ]] || false
+  # Must not modify quota-state.json (read-only)
+  [ "$(cat "$AGY_CACHE_DIR/quota-state.json")" = "{bad json" ]
+}
+
+@test "--doctor: fails cleanly when jq is missing" {
+  local fake_bin="$BATS_TEST_TMPDIR/no-jq"
+  mkdir -p "$fake_bin"
+  ln -s "$(command -v bash)" "$fake_bin/bash"
+  run bash -c "PATH=\"$fake_bin\" bash \"$SCRIPT\" --doctor </dev/null"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL jq "* ]] || false
+}

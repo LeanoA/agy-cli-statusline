@@ -2,6 +2,109 @@
 
 set -Eeuo pipefail
 
+# --- 0. Env Defaults ---
+AGY_CACHE_DIR="${AGY_CACHE_DIR:-$HOME/.cache/agy-statusline}"
+AGY_DEBUG_FILE="${AGY_STATUSLINE_DEBUG_FILE:-$AGY_CACHE_DIR/payloads.jsonl}"
+if [[ -n "${AGY_STATUSLINE_DEBUG_FLAG:-}" ]]; then
+    AGY_DEBUG_FLAG="$AGY_STATUSLINE_DEBUG_FLAG"
+elif [[ "$AGY_DEBUG_FILE" == */* ]]; then
+    AGY_DEBUG_FLAG="${AGY_DEBUG_FILE%/*}/debug.on"
+else
+    AGY_DEBUG_FLAG="debug.on"
+fi
+AGY_SETTINGS_FILE="${AGY_SETTINGS_FILE:-$HOME/.gemini/antigravity-cli/settings.json}"
+
+# --- 0b. Read-only self-diagnostics (--doctor) ---
+run_doctor() {
+    local fails=0
+    local quota_state_file="${AGY_QUOTA_STATE_FILE:-$AGY_CACHE_DIR/quota-state.json}"
+    local vcs_cache_file="${AGY_VCS_CACHE_FILE:-$AGY_CACHE_DIR/vcs-cache.tsv}"
+    local jq_ver="" git_ver="" sl_cmd="" sl_enabled="" tmp_cache="" smoke_out="" ms="" t0="" t1=""
+
+    printf "OK   bash %s\n" "${BASH_VERSION:-unknown}"
+
+    if command -v jq >/dev/null 2>&1; then
+        jq_ver="$(jq --version 2>/dev/null || printf 'unknown')"
+        printf "OK   jq %s\n" "$jq_ver"
+    else
+        printf "FAIL jq not found (required)\n"
+        fails=1
+    fi
+
+    if command -v git >/dev/null 2>&1; then
+        git_ver="$(git --version 2>/dev/null || printf 'unknown')"
+        printf "OK   %s\n" "$git_ver"
+    else
+        printf "WARN git not found (optional; branch still reads .git/HEAD)\n"
+    fi
+
+    if [[ -f "$AGY_SETTINGS_FILE" && "$fails" -eq 0 ]]; then
+        if jq -e . "$AGY_SETTINGS_FILE" >/dev/null 2>&1; then
+            sl_enabled="$(jq -r '.statusLine.enabled // false' "$AGY_SETTINGS_FILE" 2>/dev/null || printf 'false')"
+            sl_cmd="$(jq -r '.statusLine.command // ""' "$AGY_SETTINGS_FILE" 2>/dev/null || true)"
+            if [[ "$sl_enabled" == "true" && -n "$sl_cmd" && -x "$sl_cmd" ]]; then
+                printf "OK   settings %s (%s)\n" "$AGY_SETTINGS_FILE" "$sl_cmd"
+            else
+                printf "WARN settings statusLine enabled=%s command=%s\n" "$sl_enabled" "${sl_cmd:-<empty>}"
+            fi
+        else
+            printf "WARN settings invalid JSON: %s\n" "$AGY_SETTINGS_FILE"
+        fi
+    elif [[ ! -f "$AGY_SETTINGS_FILE" ]]; then
+        printf "WARN settings missing: %s\n" "$AGY_SETTINGS_FILE"
+    fi
+
+    if [[ -f "$quota_state_file" && "$fails" -eq 0 ]]; then
+        if jq -e 'type == "object"' "$quota_state_file" >/dev/null 2>&1; then
+            printf "OK   quota-state %s\n" "$quota_state_file"
+        else
+            printf "WARN quota-state corrupt JSON (auto-recovers on next render): %s\n" "$quota_state_file"
+        fi
+    else
+        printf "OK   quota-state not created yet (%s)\n" "$quota_state_file"
+    fi
+
+    if [[ -f "$vcs_cache_file" ]]; then
+        local vcs_n=0
+        while IFS= read -r _; do vcs_n=$(( vcs_n + 1 )); done < "$vcs_cache_file" 2>/dev/null || true
+        printf "OK   vcs-cache %s (%d entries)\n" "$vcs_cache_file" "$vcs_n"
+    else
+        printf "OK   vcs-cache not created yet (%s)\n" "$vcs_cache_file"
+    fi
+
+    if [[ "${AGY_STATUSLINE_DEBUG:-0}" == "1" || -f "$AGY_DEBUG_FLAG" ]]; then
+        printf "WARN debug capture active (%s)\n" "$AGY_DEBUG_FILE"
+    else
+        printf "OK   debug capture off\n"
+    fi
+
+    if (( fails == 0 )); then
+        tmp_cache="$(mktemp -d 2>/dev/null || true)"
+        if command -v perl >/dev/null 2>&1; then
+            t0="$(perl -MTime::HiRes=time -e 'printf "%.0f\n", time*1000' 2>/dev/null || true)"
+        fi
+        smoke_out="$(printf '%s' '{"agent_state":"idle","model":{"display_name":"Gemini Helium (High)"},"terminal_width":160,"vcs":{"branch":"main","dirty":false},"context_window":{"used_percentage":20},"quota":{"gemini-5h":{"remaining_fraction":0.8,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.9,"reset_in_seconds":86400}}}' | AGY_CACHE_DIR="${tmp_cache:-/dev/null/nope}" bash "$0" 2>/dev/null || true)"
+        if [[ -n "$t0" ]]; then
+            t1="$(perl -MTime::HiRes=time -e 'printf "%.0f\n", time*1000' 2>/dev/null || true)"
+            if [[ -n "$t1" ]]; then ms=" ($(( t1 - t0 )) ms)"; fi
+        fi
+        if [[ -n "$tmp_cache" ]]; then rm -rf "$tmp_cache" 2>/dev/null || true; fi
+        if [[ "$smoke_out" == *"Agy CLI"* ]]; then
+            printf "OK   smoke-render%s\n" "$ms"
+        else
+            printf "FAIL smoke-render returned empty or unexpected output\n"
+            fails=1
+        fi
+    fi
+
+    return "$fails"
+}
+
+if [[ "${1:-}" == "--doctor" ]]; then
+    run_doctor
+    exit $?
+fi
+
 # --- 1. Dependencies Check ---
 if ! command -v jq >/dev/null 2>&1; then
     printf "jq not found\n"
@@ -20,10 +123,6 @@ fi
 
 # --- 2b. Optional payload capture (opt-in via AGY_STATUSLINE_DEBUG=1 or debug.on sentinel) ---
 # Appends {ts, payload} as one JSONL line. Failures never affect rendering.
-AGY_CACHE_DIR="${AGY_CACHE_DIR:-$HOME/.cache/agy-statusline}"
-AGY_DEBUG_FILE="${AGY_STATUSLINE_DEBUG_FILE:-$AGY_CACHE_DIR/payloads.jsonl}"
-AGY_DEBUG_FLAG="${AGY_STATUSLINE_DEBUG_FLAG:-$(dirname "$AGY_DEBUG_FILE")/debug.on}"
-AGY_SETTINGS_FILE="${AGY_SETTINGS_FILE:-$HOME/.gemini/antigravity-cli/settings.json}"
 
 capture_payload() {
     local file="$AGY_DEBUG_FILE"
