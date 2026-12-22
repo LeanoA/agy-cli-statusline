@@ -1,6 +1,8 @@
 temp/
 .*
 !.gitignore
+!.github/
+!.github/**
 build_registry.py
 gemini.md
 skills-lock.json
