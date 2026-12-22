@@ -517,3 +517,60 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"Orch: Carbon (Med) → Hydrogen (High)"* ]] || false
 }
+
+@test "Quota: routes Gemini Helium and bare Helium names (including Orchestrator) to gemini buckets" {
+  p_gemini_helium='{"model":{"display_name":"Gemini Helium (High)"},"terminal_width":200,"quota":{"3p-5h":{"remaining_fraction":0.22,"reset_in_seconds":3600},"3p-weekly":{"remaining_fraction":0.33,"reset_in_seconds":604800},"gemini-argon-wtu-weekly":{"remaining_fraction":0.55,"reset_in_seconds":567381},"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  run bash -c "printf '%s' '$p_gemini_helium' | bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Gemini Helium (High)"* ]] || false
+  [[ "$output" == *"5H: "*"81%"* ]] || false
+  [[ "$output" == *"7D: "*"93%"* ]] || false
+  [[ "$output" != *"22%"* ]] || false
+  [[ "$output" != *"55%"* ]] || false
+
+  p_bare_helium='{"model":{"display_name":"Helium (High)"},"terminal_width":200,"quota":{"3p-5h":{"remaining_fraction":0.22,"reset_in_seconds":3600},"3p-weekly":{"remaining_fraction":0.33,"reset_in_seconds":604800},"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  run bash -c "printf '%s' '$p_bare_helium' | bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"5H: "*"81%"* ]] || false
+  [[ "$output" == *"7D: "*"93%"* ]] || false
+  [[ "$output" != *"22%"* ]] || false
+
+  cat > "$AGY_SETTINGS_FILE" <<'EOF'
+{"orchestrator":{"planner":"Gemini Helium (Medium)","executor":"Helium (High)"}}
+EOF
+  p_orch_helium='{"model":{"display_name":"Orchestrator (Helium)"},"terminal_width":200,"quota":{"3p-5h":{"remaining_fraction":0.22,"reset_in_seconds":3600},"3p-weekly":{"remaining_fraction":0.33,"reset_in_seconds":604800},"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  run bash -c "printf '%s' '$p_orch_helium' | bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Orch: Helium (Med) → Helium (High)"* ]] || false
+  [[ "$output" == *"5H: "*"81%"* ]] || false
+  [[ "$output" == *"7D: "*"93%"* ]] || false
+  [[ "$output" != *"22%"* ]] || false
+}
+
+@test "Quota state: falls back to default session_id when session_id is empty, null, or omitted" {
+  local state_file="$AGY_CACHE_DIR/quota-state.json"
+
+  p_empty='{"session_id":"","model":{"display_name":"Gemini Helium (High)"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  rm -f "$state_file"
+  run bash -c "printf '%s' '$p_empty' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run jq -r 'keys | sort | join(",")' "$state_file"
+  [ "$status" -eq 0 ]
+  [ "$output" = "default:gemini-5h,default:gemini-weekly" ]
+
+  p_null='{"session_id":null,"model":{"display_name":"Gemini Helium (High)"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  rm -f "$state_file"
+  run bash -c "printf '%s' '$p_null' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run jq -r 'keys | sort | join(",")' "$state_file"
+  [ "$status" -eq 0 ]
+  [ "$output" = "default:gemini-5h,default:gemini-weekly" ]
+
+  p_omitted='{"model":{"display_name":"Gemini Helium (High)"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  rm -f "$state_file"
+  run bash -c "printf '%s' '$p_omitted' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run jq -r 'keys | sort | join(",")' "$state_file"
+  [ "$status" -eq 0 ]
+  [ "$output" = "default:gemini-5h,default:gemini-weekly" ]
+}
