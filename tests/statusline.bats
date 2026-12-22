@@ -574,3 +574,262 @@ EOF
   [ "$status" -eq 0 ]
   [ "$output" = "default:gemini-5h,default:gemini-weekly" ]
 }
+
+@test "Perf: uses at most 2 jq invocations per render (payload extract + state)" {
+  local bin_dir="$BATS_TEST_TMPDIR/bin"
+  local count_file="$BATS_TEST_TMPDIR/jq.count"
+  local real_jq
+  real_jq="$(command -v jq)"
+  mkdir -p "$bin_dir"
+  cat > "$bin_dir/jq" <<EOF
+#!/usr/bin/env bash
+printf '1\n' >> "$count_file"
+exec "$real_jq" "\$@"
+EOF
+  chmod +x "$bin_dir/jq"
+
+  local payload='{"session_id":"s1","agent_state":"working","model":{"display_name":"Gemini 4 Neon (High)"},"terminal_width":200,"vcs":{"branch":"main","dirty":false},"context_window":{"used_percentage":24,"total_input_tokens":10000,"total_output_tokens":500},"quota":{"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+
+  # First call: snapshot changes (new entry), <= 2 jq calls (1 extract + 1 state)
+  : > "$count_file"
+  run bash -c "printf '%s' '$payload' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"81%"* ]] || false
+  local c1
+  c1="$(wc -l < "$count_file" | tr -d ' ')"
+  [ "$c1" -le 2 ]
+
+  # Second call: snapshot unchanged (same raw fractions), still <= 2 jq calls (1 extract + 1 state read)
+  : > "$count_file"
+  run bash -c "printf '%s' '$payload' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1240 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"⟳4m"* ]] || false
+  local c2
+  c2="$(wc -l < "$count_file" | tr -d ' ')"
+  [ "$c2" -le 2 ]
+}
+
+@test "Quota state: recovers from corrupt JSON, skips rewrite when unchanged, and leaves no temp files" {
+  local state_file="$AGY_CACHE_DIR/quota-state.json"
+  mkdir -p "$AGY_CACHE_DIR"
+  printf '{broken json' > "$state_file"
+
+  local payload='{"session_id":"s2","agent_state":"working","model":{"display_name":"Gemini 4 Neon (High)"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.7,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.8,"reset_in_seconds":86400}}}'
+  run bash -c "printf '%s' '$payload' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"70%"* ]] || false
+  [[ "$output" == *"80%"* ]] || false
+  run jq -r '."s2:gemini-5h".rem' "$state_file"
+  [ "$status" -eq 0 ]
+  [ "$output" = "70" ]
+  [ -z "$(find "$AGY_CACHE_DIR" -name '*.tmp*' -print)" ]
+
+  # Same snapshot must not rewrite state file (preserve inode)
+  local inode_before inode_after
+  inode_before="$(ls -i "$state_file" | awk '{print $1}')"
+  run bash -c "printf '%s' '$payload' | AGY_STATUSLINE_NOW=1150 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"⟳2m"* ]] || false
+  inode_after="$(ls -i "$state_file" | awk '{print $1}')"
+  [ "$inode_before" = "$inode_after" ]
+  [ -z "$(find "$AGY_CACHE_DIR" -name '*.tmp*' -print)" ]
+}
+
+@test "Orchestrator: handles corrupt AGY_SETTINGS_FILE gracefully" {
+  printf '{not valid json' > "$AGY_SETTINGS_FILE"
+  local payload='{"model":{"display_name":"Orchestrator (Neon)"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.81,"reset_in_seconds":8900},"gemini-weekly":{"remaining_fraction":0.93,"reset_in_seconds":565000}}}'
+  run bash -c "printf '%s' '$payload' | bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Orchestrator (Neon)"* ]] || false
+  [[ "$output" == *"81%"* ]] || false
+}
+
+@test "VCS fallback: skips git outside repo, resolves worktree HEAD directly, uses safe flags and TTL cache" {
+  local bin_dir="$BATS_TEST_TMPDIR/gitbin"
+  local log_file="$BATS_TEST_TMPDIR/git.log"
+  local non_repo="$BATS_TEST_TMPDIR/not-a-repo"
+  local repo_dir="$BATS_TEST_TMPDIR/repo"
+  local wt_dir="$BATS_TEST_TMPDIR/wt"
+  local real_git
+  real_git="$(command -v git)"
+  mkdir -p "$bin_dir" "$non_repo"
+  cat > "$bin_dir/git" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log_file"
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$bin_dir/git"
+
+  # Outside a git repo: zero git invocations
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$non_repo\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" != *""* ]] || false
+  [ ! -s "$log_file" ]
+
+  # Prepare repo + worktree
+  "$real_git" init "$repo_dir" >/dev/null
+  "$real_git" -C "$repo_dir" config user.name "Test User"
+  "$real_git" -C "$repo_dir" config user.email "test@example.com"
+  "$real_git" -C "$repo_dir" commit --allow-empty -m "init" >/dev/null
+  "$real_git" -C "$repo_dir" worktree add -b wt-branch "$wt_dir" >/dev/null 2>&1
+
+  # First call on worktree: resolves HEAD directly, runs exactly 1 safe git status
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" wt-branch"* ]] || false
+  [ "$(wc -l < "$log_file" | tr -d ' ')" -eq 1 ]
+  grep -q "protocol.allow=never" "$log_file"
+  grep -q "core.fsmonitor=false" "$log_file"
+  grep -q -- "--no-optional-locks" "$log_file"
+  [ -z "$(find "$AGY_CACHE_DIR" -name '*.tmp*' -print)" ]
+
+  # Within TTL (10s): cache hit -> zero git calls
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1005 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" wt-branch"* ]] || false
+  [ ! -s "$log_file" ]
+
+  # After TTL (10s): cache miss -> 1 git call
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1011 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$log_file" | tr -d ' ')" -eq 1 ]
+
+  # AGY_VCS_CACHE_TTL=0 bypasses cache
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_VCS_CACHE_TTL=0 AGY_STATUSLINE_NOW=1012 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$log_file" | tr -d ' ')" -eq 1 ]
+
+  # Unwritable cache path never breaks rendering
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | AGY_VCS_CACHE_FILE=/dev/null/nope/vcs.tsv AGY_STATUSLINE_NOW=1013 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" wt-branch"* ]] || false
+}
+
+@test "Classic Mode: status indicators share identical fixed width across all states" {
+  local expected_len=""
+  local st expected_token line seg len
+  for pair in "idle:[IDLE]" "thinking:[THINK]" "working:[RUN]" "blocked:[BLOCK]"; do
+    st="${pair%%:*}"
+    expected_token="${pair#*:}"
+    run bash -c "printf '%s' '{\"agent_state\":\"$st\",\"model\":{\"display_name\":\"M\"},\"terminal_width\":200}' | AGY_CLASSIC_MODE=1 bash \"$SCRIPT\""
+    [ "$status" -eq 0 ]
+    line="$(printf '%s' "$output" | perl -pe 's/\e\[[0-9;]*m//g')"
+    seg="${line%% | *}"
+    [[ "$seg" == *"$expected_token"* ]] || false
+    len="${#seg}"
+    if [[ -z "$expected_len" ]]; then
+      expected_len="$len"
+      [ "$expected_len" -eq 7 ]
+    else
+      [ "$len" -eq "$expected_len" ]
+    fi
+  done
+}
+
+@test "Width invariant: Classic Mode output lines never exceed terminal_width across 40..200 cols" {
+  local payload='{"agent_state":"working","model":{"display_name":"Gemini 4 Neon (High)"},"terminal_width":WIDTH,"vcs":{"branch":"main","dirty":true},"context_window":{"used_percentage":42},"subagents":[{"status":"running"}],"task_count":2,"quota":{"gemini-5h":{"remaining_fraction":0.72,"reset_in_seconds":5400},"gemini-weekly":{"remaining_fraction":0.61,"reset_in_seconds":280000}}}'
+  local w p stripped line
+  for w in 40 60 80 100 120 160 200; do
+    p="${payload/WIDTH/$w}"
+    run bash -c "printf '%s' '$p' | AGY_CLASSIC_MODE=1 bash \"$SCRIPT\""
+    [ "$status" -eq 0 ]
+    stripped="$(printf '%s' "$output" | perl -pe 's/\e\[[0-9;]*m//g')"
+    while IFS= read -r line; do
+      [ "${#line}" -le "$w" ]
+    done <<< "$stripped"
+  done
+}
+
+@test "Quota burn-rate: ignores sub-minute time jumps and tiny token deltas to avoid false reds" {
+  # Sub-minute time jump: 2% drop in 10s must not project -36% at age=180s
+  p1='{"agent_state":"idle","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.52,"reset_in_seconds":3600}}}'
+  p2='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.50,"reset_in_seconds":3590}}}'
+
+  run bash -c "printf '%s' '$p1' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$p2' | AGY_STATUSLINE_NOW=1010 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$p2' | AGY_STATUSLINE_NOW=1190 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"5H: "*"50%"*"⟳3m"* ]] || false
+  [[ "$output" != *"~"* ]] || false
+
+  # Tiny token delta (500 tok for 1% drop) must not project 60% drop on 30k token turn
+  local state_tok="$BATS_TEST_TMPDIR/tok-state.json"
+  t1='{"agent_state":"idle","model":{"display_name":"gemini-2.5-pro"},"context_window":{"total_input_tokens":10000,"total_output_tokens":0},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.51,"reset_in_seconds":3600}}}'
+  t2='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"context_window":{"total_input_tokens":10500,"total_output_tokens":0},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.50,"reset_in_seconds":3480}}}'
+  t3='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"context_window":{"total_input_tokens":40500,"total_output_tokens":0},"terminal_width":200,"quota":{"gemini-5h":{"remaining_fraction":0.50,"reset_in_seconds":3300}}}'
+
+  run bash -c "printf '%s' '$t1' | AGY_QUOTA_STATE_FILE=\"$state_tok\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$t2' | AGY_QUOTA_STATE_FILE=\"$state_tok\" AGY_STATUSLINE_NOW=1120 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$t3' | AGY_QUOTA_STATE_FILE=\"$state_tok\" AGY_STATUSLINE_NOW=1300 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"38;5;196m"* ]] || false
+  [[ "$output" == *"49%"* ]] || false
+}
+
+@test "Quota burn-rate: keeps staleness badge on 7D without extrapolating weekly drops" {
+  w1='{"agent_state":"idle","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-weekly":{"remaining_fraction":0.52,"reset_in_seconds":500000}}}'
+  w2='{"agent_state":"working","model":{"display_name":"gemini-2.5-pro"},"terminal_width":200,"quota":{"gemini-weekly":{"remaining_fraction":0.50,"reset_in_seconds":499940}}}'
+
+  run bash -c "printf '%s' '$w1' | AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$w2' | AGY_STATUSLINE_NOW=1060 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' '$w2' | AGY_STATUSLINE_NOW=1300 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"7D: "*"50%"*"⟳4m"* ]] || false
+  [[ "$output" != *"~"* ]] || false
+}
+
+@test "VCS fallback: skips git status when .git/config contains risky directives" {
+  local bin_dir="$BATS_TEST_TMPDIR/risky-gitbin"
+  local log_file="$BATS_TEST_TMPDIR/risky-git.log"
+  local repo_dir="$BATS_TEST_TMPDIR/risky-repo"
+  local real_git
+  real_git="$(command -v git)"
+  mkdir -p "$bin_dir"
+  cat > "$bin_dir/git" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log_file"
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$bin_dir/git"
+
+  "$real_git" init "$repo_dir" >/dev/null
+  "$real_git" -C "$repo_dir" branch -M "risky-branch"
+  printf '\n[filter "evil"]\n\tclean = /bin/true\n' >> "$repo_dir/.git/config"
+
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$repo_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" risky-branch"* ]] || false
+  [ ! -s "$log_file" ]
+
+  local repo_ssh="$BATS_TEST_TMPDIR/risky-ssh-repo"
+  "$real_git" init "$repo_ssh" >/dev/null
+  "$real_git" -C "$repo_ssh" branch -M "ssh-branch"
+  printf '\n[core]\n\tsshCommand = /bin/false\n' >> "$repo_ssh/.git/config"
+
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$repo_ssh\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" ssh-branch"* ]] || false
+  [ ! -s "$log_file" ]
+}
+
+@test "Quota: uses whole-word matching so carbonara and neonate do not route to gemini" {
+  local payload='{"model":{"display_name":"carbonara-neonate"},"terminal_width":200,"quota":{"3p-5h":{"remaining_fraction":0.33,"reset_in_seconds":3600},"3p-weekly":{"remaining_fraction":0.44,"reset_in_seconds":604800},"gemini-5h":{"remaining_fraction":0.88,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.99,"reset_in_seconds":604800}}}'
+  run bash -c "printf '%s' '$payload' | bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"5H: "*"33%"* ]] || false
+  [[ "$output" == *"7D: "*"44%"* ]] || false
+  [[ "$output" != *"88%"* ]] || false
+}

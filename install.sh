@@ -42,7 +42,9 @@ SETTINGS_BAK="$SETTINGS_DIR/settings.json.bak"
 mkdir -p "$SETTINGS_DIR"
 
 if [ -f "$SETTINGS_FILE" ]; then
-  cp "$SETTINGS_FILE" "$SETTINGS_BAK"
+  if [ ! -f "$SETTINGS_BAK" ]; then
+    cp "$SETTINGS_FILE" "$SETTINGS_BAK"
+  fi
 else
   echo "{}" > "$SETTINGS_FILE"
 fi

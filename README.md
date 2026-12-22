@@ -20,8 +20,10 @@ This plugin is fully compatible with:
 - **Windows (via WSL)**
 
 Runtime dependencies:
-- **`bash`** and **`jq`** (required)
-- **`git`** (optional, used as a fallback when `vcs` metadata is omitted from the payload)
+- **`bash`** (compatible with macOS default Bash 3.2+ — no Bash 4+ features required) and **`jq`** (required)
+- **`git`** (optional, used only on cache miss for dirty status when `vcs` metadata is omitted from the payload; branch/HEAD reads `.git/HEAD` directly)
+
+Cold-spawn render latency (measured on macOS, Bash 3.2.57 / `jq` 1.7.1, N=10): ~**37 ms** with `vcs` payload or cached Git status (down from ~89–113 ms).
 
 To get the most out of the visual experience, you should use a [Nerd Font](https://www.nerdfonts.com/). The glyphs and icons that make the status line pop rely heavily on Nerd Fonts (like JetBrains Mono or FiraCode). If you absolutely cannot use one, there is a classic fallback mode available.
 
@@ -64,7 +66,7 @@ The status line dynamically renders the following data from the JSON payload:
 *   **Workers**: Active subagents and background tasks.
 *   **Quotas**: Remaining 5H and 7D API quotas, plus reset times:
     *   **Dynamic Bucket Routing**: Automatically selects Argon (`gemini-argon-wtu-weekly`, falling back to unified `gemini-5h` / `gemini-weekly` when dedicated Argon buckets are absent), standard Gemini (`gemini-5h` / `gemini-weekly`), or third-party (`3p-5h` / `3p-weekly`) quota buckets based on the active model (or the active Orchestrator role, defaulting to the executor unless `plan` mode is reported). When a model only has a 7D bucket (such as legacy Argon WTU weekly), `5H: N/A` is rendered to preserve the two-column quota layout.
-    *   **Mid-Turn Staleness & Burn-Rate Projection**: Because `agy` only refreshes `.quota` from the backend at the end of a prompt, long active turns (`thinking`/`working`) display a staleness age badge (`⟳Xm`, configurable via `AGY_QUOTA_STALE_SECONDS`, default `120`) and project remaining quota (`~X%`) from observed time/token burn rate, applying warning (`<=40%`) and critical (`<=15%`) colors to the projected value before quota runs out.
+    *   **Mid-Turn Staleness & Burn-Rate Projection**: Because `agy` only refreshes `.quota` from the backend at the end of a prompt, long active turns (`thinking`/`working`) display a staleness age badge (`⟳Xm`, configurable via `AGY_QUOTA_STALE_SECONDS`, default `120`) on both `5H` and `7D`. On `5H`, when the prior sample spans at least `60s` (or `5000` tokens), remaining quota is projected (`~X%`) from observed time/token burn rate with warning (`<=40%`) and critical (`<=15%`) colors; `7D` avoids linear per-turn extrapolation to prevent false alarms.
 
 ## Classic Mode
 
@@ -79,7 +81,9 @@ export AGY_CLASSIC_MODE=1
 | :--- | :--- | :--- |
 | `AGY_CLASSIC_MODE` | `0` | Set to `1` to replace Nerd Font icons with ASCII/Unicode fallbacks (`~4m` instead of `⟳4m`). |
 | `AGY_SETTINGS_FILE` | `~/.gemini/antigravity-cli/settings.json` | Antigravity CLI settings file used to resolve Orchestrator planner/executor models. |
-| `AGY_CACHE_DIR` | `~/.cache/agy-statusline` | Directory used for quota state caching and debug capture files. |
+| `AGY_CACHE_DIR` | `~/.cache/agy-statusline` | Directory used for quota state caching, VCS dirty caching, and debug capture files. |
+| `AGY_VCS_CACHE_FILE` | `$AGY_CACHE_DIR/vcs-cache.tsv` | Atomic TTL cache storing Git dirty state per repo root when `vcs` metadata is omitted from the payload. |
+| `AGY_VCS_CACHE_TTL` | `10` | Seconds to reuse cached Git dirty state (`0` disables caching). Branch/HEAD resolution reads `.git/HEAD` directly (including worktrees) with no `git` subprocess. |
 | `AGY_QUOTA_STALE_SECONDS` | `120` | Seconds before an unchanged quota snapshot during an active turn displays the staleness badge and burn-rate projection. |
 | `AGY_QUOTA_STATE_FILE` | `$AGY_CACHE_DIR/quota-state.json` | JSON file storing per-session quota snapshots for staleness and burn-rate calculations. |
 | `AGY_STATUSLINE_DEBUG` | `0` | Set to `1` to log raw payloads as JSONL. |
