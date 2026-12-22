@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bats jq shellcheck
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v bats >/dev/null 2>&1; then brew install bats-core; fi
+          if ! command -v jq >/dev/null 2>&1; then brew install jq; fi
+          if ! command -v shellcheck >/dev/null 2>&1; then brew install shellcheck; fi
+
+      - name: Syntax check
+        run: bash -n statusline.sh
+
+      - name: ShellCheck
+        run: shellcheck statusline.sh install.sh uninstall.sh
+
+      - name: Run BATS suite
+        run: bats tests/
+
+      - name: Doctor smoke check
+        run: bash statusline.sh --doctor </dev/null
