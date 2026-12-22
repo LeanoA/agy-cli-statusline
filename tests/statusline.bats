@@ -643,3 +643,69 @@ EOF
   [[ "$output" == *"Orchestrator (Neon)"* ]] || false
   [[ "$output" == *"81%"* ]] || false
 }
+
+@test "VCS fallback: skips git outside repo, resolves worktree HEAD directly, uses safe flags and TTL cache" {
+  local bin_dir="$BATS_TEST_TMPDIR/gitbin"
+  local log_file="$BATS_TEST_TMPDIR/git.log"
+  local non_repo="$BATS_TEST_TMPDIR/not-a-repo"
+  local repo_dir="$BATS_TEST_TMPDIR/repo"
+  local wt_dir="$BATS_TEST_TMPDIR/wt"
+  local real_git
+  real_git="$(command -v git)"
+  mkdir -p "$bin_dir" "$non_repo"
+  cat > "$bin_dir/git" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log_file"
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$bin_dir/git"
+
+  # Outside a git repo: zero git invocations
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$non_repo\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" != *""* ]] || false
+  [ ! -s "$log_file" ]
+
+  # Prepare repo + worktree
+  "$real_git" init "$repo_dir" >/dev/null
+  "$real_git" -C "$repo_dir" config user.name "Test User"
+  "$real_git" -C "$repo_dir" config user.email "test@example.com"
+  "$real_git" -C "$repo_dir" commit --allow-empty -m "init" >/dev/null
+  "$real_git" -C "$repo_dir" worktree add -b wt-branch "$wt_dir" >/dev/null 2>&1
+
+  # First call on worktree: resolves HEAD directly, runs exactly 1 safe git status
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" wt-branch"* ]] || false
+  [ "$(wc -l < "$log_file" | tr -d ' ')" -eq 1 ]
+  grep -q "protocol.allow=never" "$log_file"
+  grep -q "core.fsmonitor=false" "$log_file"
+  grep -q -- "--no-optional-locks" "$log_file"
+  [ -z "$(find "$AGY_CACHE_DIR" -name '*.tmp*' -print)" ]
+
+  # Within TTL (10s): cache hit -> zero git calls
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1005 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" wt-branch"* ]] || false
+  [ ! -s "$log_file" ]
+
+  # After TTL (10s): cache miss -> 1 git call
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1011 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$log_file" | tr -d ' ')" -eq 1 ]
+
+  # AGY_VCS_CACHE_TTL=0 bypasses cache
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_VCS_CACHE_TTL=0 AGY_STATUSLINE_NOW=1012 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$log_file" | tr -d ' ')" -eq 1 ]
+
+  # Unwritable cache path never breaks rendering
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$wt_dir\"}' | AGY_VCS_CACHE_FILE=/dev/null/nope/vcs.tsv AGY_STATUSLINE_NOW=1013 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" wt-branch"* ]] || false
+}

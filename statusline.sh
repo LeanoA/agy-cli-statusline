@@ -148,18 +148,123 @@ parsed_fields=$(printf "%s" "$json_payload" | jq -r "$JQ_BUCKET_HELPERS"'
     IFS= read -r quota_wk_rst || true
 } <<< "$parsed_fields"
 
+now_ts="${AGY_STATUSLINE_NOW:-$(date +%s)}"
+
+# Walk up from start dir in pure Bash to find .git (dir or worktree file) and read HEAD directly.
+find_git_info() {
+    local dir="$1"
+    local depth=0
+    local git_dir=""
+    local head_line=""
+    local gitdir_line=""
+
+    # Strip trailing slashes (preserve single "/")
+    while [[ "$dir" != "/" && "$dir" == */ ]]; do
+        dir="${dir%/}"
+    done
+
+    while (( depth < 16 )) && [[ -n "$dir" ]]; do
+        if [[ -d "$dir/.git" ]]; then
+            git_dir="$dir/.git"
+            break
+        elif [[ -f "$dir/.git" ]]; then
+            IFS= read -r gitdir_line < "$dir/.git" || gitdir_line=""
+            if [[ "$gitdir_line" =~ ^gitdir:[[:space:]]*(.+)$ ]]; then
+                git_dir="${BASH_REMATCH[1]}"
+                git_dir="${git_dir%$'\r'}"
+                if [[ "$git_dir" != /* ]]; then
+                    if [[ "$dir" == "/" ]]; then
+                        git_dir="/$git_dir"
+                    else
+                        git_dir="$dir/$git_dir"
+                    fi
+                fi
+                break
+            fi
+        fi
+        if [[ "$dir" == "/" ]]; then
+            break
+        fi
+        dir="${dir%/*}"
+        if [[ -z "$dir" ]]; then dir="/"; fi
+        depth=$(( depth + 1 ))
+    done
+
+    if [[ -z "$git_dir" || ! -f "$git_dir/HEAD" ]]; then
+        return 1
+    fi
+
+    IFS= read -r head_line < "$git_dir/HEAD" || return 1
+    head_line="${head_line%$'\r'}"
+    if [[ "$head_line" == "ref: refs/heads/"* ]]; then
+        git_branch="${head_line#ref: refs/heads/}"
+    elif [[ "$head_line" == "ref: "* ]]; then
+        git_branch="${head_line#ref: }"
+    elif [[ -n "$head_line" ]]; then
+        git_branch="${head_line:0:7}"
+    else
+        return 1
+    fi
+    git_root="$dir"
+    return 0
+}
+
+get_git_dirty_cached() {
+    local repo_root="$1"
+    local cache_file="${AGY_VCS_CACHE_FILE:-$AGY_CACHE_DIR/vcs-cache.tsv}"
+    local cache_ttl="${AGY_VCS_CACHE_TTL:-10}"
+    local use_cache=0
+    local cached_lines=""
+    local c_ts c_dirty c_root age
+    local kept_lines=""
+    local kept_count=0
+    local dirty_val="false"
+
+    if [[ "$cache_ttl" =~ ^[0-9]+$ ]] && (( cache_ttl > 0 )) && [[ "$now_ts" =~ ^[0-9]+$ ]]; then
+        use_cache=1
+    fi
+
+    if (( use_cache == 1 )) && [[ -f "$cache_file" ]]; then
+        while IFS=$'\t' read -r c_ts c_dirty c_root; do
+            if [[ -z "$c_root" || ! "$c_ts" =~ ^[0-9]+$ ]]; then
+                continue
+            fi
+            if [[ "$c_root" == "$repo_root" ]]; then
+                age=$(( now_ts - c_ts ))
+                if (( age >= 0 && age < cache_ttl )) && [[ "$c_dirty" == "true" || "$c_dirty" == "false" ]]; then
+                    git_dirty="$c_dirty"
+                    return 0
+                fi
+                continue
+            fi
+            if (( kept_count < 19 )); then
+                if [[ -n "$kept_lines" ]]; then
+                    kept_lines+=$'\n'
+                fi
+                kept_lines+="${c_ts}"$'\t'"${c_dirty}"$'\t'"${c_root}"
+                kept_count=$(( kept_count + 1 ))
+            fi
+        done < "$cache_file" 2>/dev/null || true
+    fi
+
+    if [[ -n "$(git -C "$repo_root" -c protocol.allow=never -c core.fsmonitor=false --no-optional-locks status --porcelain -uno 2>/dev/null)" ]]; then
+        dirty_val="true"
+    fi
+    git_dirty="$dirty_val"
+
+    if (( use_cache == 1 )); then
+        cached_lines="${now_ts}"$'\t'"${dirty_val}"$'\t'"${repo_root}"
+        if [[ -n "$kept_lines" ]]; then
+            cached_lines+=$'\n'"$kept_lines"
+        fi
+        atomic_write_file "$cache_file" "$cached_lines"
+    fi
+}
+
+git_root=""
 if [[ -z "$git_branch" && -n "$cwd" ]]; then
-    if git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        git_branch=$(git -C "$cwd" branch --show-current 2>/dev/null)
-        if [[ -z "$git_branch" ]]; then
-            git_branch=$(git -C "$cwd" rev-parse --short HEAD 2>/dev/null)
-        fi
-        
-        if [[ -n "$(git -C "$cwd" status --porcelain -uno 2>/dev/null)" ]]; then
-            git_dirty="true"
-        else
-            git_dirty="false"
-        fi
+    if find_git_info "$cwd"; then
+        get_git_dirty_cached "$git_root"
     fi
 fi
 
@@ -238,7 +343,6 @@ if [[ "$model" =~ ^[Oo]rchestrator ]]; then
     fi
 fi
 
-now_ts="${AGY_STATUSLINE_NOW:-$(date +%s)}"
 stale_threshold="${AGY_QUOTA_STALE_SECONDS:-120}"
 quota_state_file="${AGY_QUOTA_STATE_FILE:-$AGY_CACHE_DIR/quota-state.json}"
 
