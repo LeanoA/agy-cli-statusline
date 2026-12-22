@@ -21,13 +21,14 @@ setup() {
 }
 
 @test "shows all segments without wrapping on large width (terminal_width=200)" {
-  run bash -c "echo '{\"product\":\"Test\",\"model\":{\"display_name\":\"TestModel\"},\"context_window\":{\"used_percentage\":50},\"task_count\":2,\"terminal_width\":200,\"quota\":{\"gemini-5h\":{\"remaining_fraction\":0.5,\"reset_in_seconds\":18000},\"gemini-weekly\":{\"remaining_fraction\":0.8,\"reset_in_seconds\":604800}}}' | bash \"$SCRIPT\""
+  run bash -c "echo '{\"product\":\"Test\",\"model\":{\"display_name\":\"gemini-test\"},\"context_window\":{\"used_percentage\":50},\"task_count\":2,\"terminal_width\":200,\"quota\":{\"gemini-5h\":{\"remaining_fraction\":0.5,\"reset_in_seconds\":18000},\"gemini-weekly\":{\"remaining_fraction\":0.8,\"reset_in_seconds\":604800}}}' | bash \"$SCRIPT\""
   
   [ "$status" -eq 0 ]
   # All segments shown
-  [[ "$output" == *"TestModel"* ]]
-  [[ "$output" == *"󰦕 2"* ]]
-  [[ "$output" == *"5H: "* ]]
+  [[ "$output" == *"gemini-test"* ]] || false
+  [[ "$output" == *"󰦕 2"* ]] || false
+  [[ "$output" == *"5H: "* ]] || false
+  [[ "$output" == *"7D: "* ]] || false
   
   # Ensure it is a single line (no newlines other than the final one)
   # Wait, standard output always has a trailing newline from printf "%b\n" "$OUT"
