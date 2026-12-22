@@ -788,3 +788,48 @@ EOF
   [[ "$output" == *"7D: "*"50%"*"⟳4m"* ]] || false
   [[ "$output" != *"~"* ]] || false
 }
+
+@test "VCS fallback: skips git status when .git/config contains risky directives" {
+  local bin_dir="$BATS_TEST_TMPDIR/risky-gitbin"
+  local log_file="$BATS_TEST_TMPDIR/risky-git.log"
+  local repo_dir="$BATS_TEST_TMPDIR/risky-repo"
+  local real_git
+  real_git="$(command -v git)"
+  mkdir -p "$bin_dir"
+  cat > "$bin_dir/git" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log_file"
+exec "$real_git" "\$@"
+EOF
+  chmod +x "$bin_dir/git"
+
+  "$real_git" init "$repo_dir" >/dev/null
+  "$real_git" -C "$repo_dir" branch -M "risky-branch"
+  printf '\n[filter "evil"]\n\tclean = /bin/true\n' >> "$repo_dir/.git/config"
+
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$repo_dir\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" risky-branch"* ]] || false
+  [ ! -s "$log_file" ]
+
+  local repo_ssh="$BATS_TEST_TMPDIR/risky-ssh-repo"
+  "$real_git" init "$repo_ssh" >/dev/null
+  "$real_git" -C "$repo_ssh" branch -M "ssh-branch"
+  printf '\n[core]\n\tsshCommand = /bin/false\n' >> "$repo_ssh/.git/config"
+
+  : > "$log_file"
+  run bash -c "printf '%s' '{\"model\":{\"display_name\":\"M\"},\"terminal_width\":200,\"cwd\":\"$repo_ssh\"}' | PATH=\"$bin_dir:\$PATH\" AGY_STATUSLINE_NOW=1000 bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *" ssh-branch"* ]] || false
+  [ ! -s "$log_file" ]
+}
+
+@test "Quota: uses whole-word matching so carbonara and neonate do not route to gemini" {
+  local payload='{"model":{"display_name":"carbonara-neonate"},"terminal_width":200,"quota":{"3p-5h":{"remaining_fraction":0.33,"reset_in_seconds":3600},"3p-weekly":{"remaining_fraction":0.44,"reset_in_seconds":604800},"gemini-5h":{"remaining_fraction":0.88,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.99,"reset_in_seconds":604800}}}'
+  run bash -c "printf '%s' '$payload' | bash \"$SCRIPT\""
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"5H: "*"33%"* ]] || false
+  [[ "$output" == *"7D: "*"44%"* ]] || false
+  [[ "$output" != *"88%"* ]] || false
+}

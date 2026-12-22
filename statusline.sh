@@ -66,7 +66,7 @@ JQ_BUCKET_HELPERS='
           ))
         | first // null;
     def resolve_pair($qmodel):
-        if ($qmodel | test("argon"; "i")) then
+        if ($qmodel | test("\\bargon\\b"; "i")) then
             (pick_bucket("5h$"; "argon"; "")) as $b5 |
             (pick_bucket("(weekly|7d|wk)$"; "argon"; "")) as $bw |
             if ($b5 == null and $bw == null) then
@@ -76,7 +76,7 @@ JQ_BUCKET_HELPERS='
             else
                 [$b5, $bw]
             end
-        elif ($qmodel | test("gemini|carbon|hydrogen|helium|neon"; "i")) then
+        elif ($qmodel | test("\\b(gemini|carbon|hydrogen|helium|neon)\\b"; "i")) then
             [pick_bucket("5h$"; "^gemini"; "argon"), pick_bucket("(weekly|7d|wk)$"; "^gemini"; "argon")]
         else
             [pick_bucket("5h$"; "^3p"; "argon|gemini"), pick_bucket("(weekly|7d|wk)$"; "^3p"; "argon|gemini")]
@@ -206,11 +206,38 @@ find_git_info() {
         return 1
     fi
     git_root="$dir"
+    found_git_dir="$git_dir"
     return 0
+}
+
+# Skip invoking git status if repo config contains hooks/filters/includes/remote directives.
+git_config_is_unsafe() {
+    local gdir="$1"
+    local common_dir commondir_rel
+    local unsafe_re='^[[:space:]]*(\[[[:space:]]*(filter|include|includeif|diff)([[:space:]"]|\])|(fsmonitor|promisor|partialclone|sshcommand)[[:space:]]*=)'
+    if [[ -f "$gdir/config" ]] && grep -Eiq "$unsafe_re" "$gdir/config" 2>/dev/null; then
+        return 0
+    fi
+    if [[ -f "$gdir/commondir" ]]; then
+        IFS= read -r commondir_rel < "$gdir/commondir" || commondir_rel=""
+        commondir_rel="${commondir_rel%$'\r'}"
+        if [[ -n "$commondir_rel" ]]; then
+            if [[ "$commondir_rel" == /* ]]; then
+                common_dir="$commondir_rel"
+            else
+                common_dir="$gdir/$commondir_rel"
+            fi
+            if [[ -f "$common_dir/config" ]] && grep -Eiq "$unsafe_re" "$common_dir/config" 2>/dev/null; then
+                return 0
+            fi
+        fi
+    fi
+    return 1
 }
 
 get_git_dirty_cached() {
     local repo_root="$1"
+    local gdir="$2"
     local cache_file="${AGY_VCS_CACHE_FILE:-$AGY_CACHE_DIR/vcs-cache.tsv}"
     local cache_ttl="${AGY_VCS_CACHE_TTL:-10}"
     local use_cache=0
@@ -219,6 +246,11 @@ get_git_dirty_cached() {
     local kept_lines=""
     local kept_count=0
     local dirty_val="false"
+
+    if git_config_is_unsafe "$gdir"; then
+        git_dirty="false"
+        return 0
+    fi
 
     if [[ "$cache_ttl" =~ ^[0-9]+$ ]] && (( cache_ttl > 0 )) && [[ "$now_ts" =~ ^[0-9]+$ ]]; then
         use_cache=1
@@ -262,9 +294,10 @@ get_git_dirty_cached() {
 }
 
 git_root=""
+found_git_dir=""
 if [[ -z "$git_branch" && -n "$cwd" ]]; then
     if find_git_info "$cwd"; then
-        get_git_dirty_cached "$git_root"
+        get_git_dirty_cached "$git_root" "$found_git_dir"
     fi
 fi
 

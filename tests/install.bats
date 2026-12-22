@@ -66,6 +66,19 @@ teardown() {
   [[ "$output" == "true" ]]
 }
 
+@test "Preserves original settings.json.bak on repeated install" {
+  mkdir -p "$HOME/.gemini/antigravity-cli"
+  echo '{"existingKey": "originalValue"}' > "$HOME/.gemini/antigravity-cli/settings.json"
+
+  run "$INSTALL_SCRIPT"
+  [ "$status" -eq 0 ]
+  run "$INSTALL_SCRIPT"
+  [ "$status" -eq 0 ]
+
+  run cat "$HOME/.gemini/antigravity-cli/settings.json.bak"
+  [[ "$output" == '{"existingKey": "originalValue"}' ]]
+}
+
 @test "Does not print instructions to modify shell profile" {
   run "$INSTALL_SCRIPT"
   [ "$status" -eq 0 ]
